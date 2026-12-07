@@ -1,0 +1,60 @@
+# 버전 관리 및 Docker 메타 파일
+.git/
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose*.yml
+
+# Python 캐시 및 가상환경
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+
+.venv
+syncgithub.py
+syncgithub.env
+
+
+
+# 로컬 SQLite DB 및 원고 백업(개인/민감 데이터)
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+backups/
+ezprompt_backup_*.json
+
+# 환경변수 및 인증/보안 파일
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+secrets/
+
+# 로그, 임시 파일 및 개발 문서
+logs/
+*.log
+tmp/
+temp/
+notes/
+README.md
+
+# IDE / OS 생성 파일
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

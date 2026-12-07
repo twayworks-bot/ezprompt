@@ -1,0 +1,60 @@
+# Python 캐시 및 빌드 산출물
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 가상환경
+.venv/
+venv/
+env/
+
+
+.venv
+syncgithub.py
+syncgithub.env
+
+
+# SQLite 데이터베이스 및 원고 백업(개인/민감 데이터)
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+backups/
+ezprompt_backup_*.json
+
+# 환경변수 및 인증/보안 파일
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+secrets/
+
+# 로그 및 임시 파일
+logs/
+*.log
+tmp/
+temp/
+
+# IDE / OS 생성 파일
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
