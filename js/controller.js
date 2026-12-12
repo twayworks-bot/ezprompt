@@ -1,7 +1,8 @@
-import { formatParagraphHtml, parseScript } from './parser.js';
+import { formatParagraphHtml, formatParagraphSentencesHtml, parseScript } from './parser.js';
 import { DEFAULT_SAMPLE_SCRIPT, sanitizeSettings, saveStateToStorage } from './store.js';
 import { SyncManager } from './sync.js';
 import { bindClickerShortcuts } from './input.js';
+import { VOICE_STATUS, VOICE_STATUS_LABELS, VoiceTracker } from './voice.js';
 import {
   createScript,
   deleteScript,
@@ -9,9 +10,11 @@ import {
   getBackupDownloadUrl,
   getDownloadScriptUrl,
   getScript,
+  getVoiceStatus,
   listScripts,
   restoreBackup,
   restoreRevision,
+  resyncVoicePosition,
   updateScript,
 } from './api.js';
 
@@ -60,6 +63,7 @@ export function initController(initialState) {
 
   const elParaList = document.getElementById('ctrl-para-list');
   const elParaTotalCount = document.getElementById('para-total-count');
+  const elParaRangeBadge = document.getElementById('para-voice-range-badge');
 
   // 원고 편집 모달 DOM
   const elModal = document.getElementById('editor-modal');
@@ -80,9 +84,219 @@ export function initController(initialState) {
   const elLibPreviewText = document.getElementById('lib-preview-text');
   const elBackupFileInput = document.getElementById('input-backup-file');
 
+  // 실시간 음성 추적 UI DOM (컨트롤 창 전용)
+  const elVoiceStatusBadge = document.getElementById('voice-status-badge');
+  const elBtnVoiceToggle = document.getElementById('btn-voice-toggle');
+  const elBtnVoiceResume = document.getElementById('btn-voice-resume');
+  const elVoiceMeterFill = document.getElementById('voice-meter-fill');
+  const elVoiceTranscriptText = document.getElementById('voice-transcript-text');
+  const elVoiceWatchdogAlert = document.getElementById('voice-watchdog-alert');
+  const elDiagFirstResult = document.getElementById('diag-first-result');
+  const elDiagResultCount = document.getElementById('diag-result-count');
+  const elDiagLastElapsed = document.getElementById('diag-last-elapsed');
+  const elDiagRestartCount = document.getElementById('diag-restart-count');
+  const elDiagNoSpeechCount = document.getElementById('diag-nospeech-count');
+  const elDiagErrorCount = document.getElementById('diag-error-count');
+  const elVoiceDetailHint = document.getElementById('voice-detail-hint');
+  const elVoiceThreshold = document.getElementById('input-voice-threshold');
+  const elValVoiceThreshold = document.getElementById('val-voice-threshold');
+  const elVoiceHold = document.getElementById('input-voice-hold');
+  const elValVoiceHold = document.getElementById('val-voice-hold');
+  const elVoiceLookahead = document.getElementById('input-voice-lookahead');
+  const elValVoiceLookahead = document.getElementById('val-voice-lookahead');
+  const elVoiceHighlight = document.getElementById('input-voice-highlight');
+  const elVoiceResync = document.getElementById('input-voice-resync');
+  const elVoiceGeminiStatus = document.getElementById('voice-gemini-status');
+
   let libraryScripts = [];
   let selectedLibScript = null;
   let selectedRevId = null;
+  let activeSentenceIndex = -1;
+  let geminiEnabled = false;
+  let paragraphMatchScores = new Map(); // paragraphIndex -> { percent, sentenceIndex, progress }
+
+  function getScoreLevelClass(percent) {
+    if (percent >= 70) return 'score-high';
+    if (percent >= 40) return 'score-mid';
+    return 'score-low';
+  }
+
+  function applyScoreOverlay(itemEl, scoreInfo, isWaiting = false) {
+    itemEl.classList.add('in-voice-range');
+
+    let badge = itemEl.querySelector('.para-item-score');
+    if (!badge) {
+      badge = document.createElement('span');
+      itemEl.appendChild(badge);
+    }
+    let bar = itemEl.querySelector('.para-item-match-bar');
+    if (!bar) {
+      bar = document.createElement('div');
+      itemEl.appendChild(bar);
+    }
+
+    if (isWaiting || !scoreInfo) {
+      badge.textContent = '대기';
+      badge.className = 'para-item-score score-wait';
+      badge.title = '음성 추적 검색 범위 (발화 대기 중)';
+      bar.className = 'para-item-match-bar score-wait';
+      bar.style.width = '100%';
+    } else {
+      const levelClass = getScoreLevelClass(scoreInfo.percent);
+      const sentNo = (scoreInfo.sentenceIndex ?? 0) + 1;
+      const progPct = Math.round((scoreInfo.progress ?? 0) * 100);
+      badge.textContent = `${scoreInfo.percent}%`;
+      badge.className = `para-item-score ${levelClass}`;
+      badge.title = `발화 일치율 ${scoreInfo.percent}% · 매칭 문장 #${sentNo} · 단락 진행률 ${progPct}%`;
+      bar.className = `para-item-match-bar ${levelClass}`;
+      bar.style.width = `${scoreInfo.percent}%`;
+    }
+  }
+
+  function clearScoreOverlay(itemEl) {
+    itemEl.classList.remove('in-voice-range');
+    const badge = itemEl.querySelector('.para-item-score');
+    if (badge) badge.remove();
+    const bar = itemEl.querySelector('.para-item-match-bar');
+    if (bar) bar.remove();
+  }
+
+  function updateParagraphScoreBadges() {
+    const minIdx = state.currentIndex;
+    const maxIdx = Math.min(state.paragraphs.length - 1, state.currentIndex + state.settings.voiceLookaheadRange);
+    const showOverlay = voiceTracker.running;
+
+    if (elParaRangeBadge) {
+      elParaRangeBadge.classList.toggle('hidden', !showOverlay);
+      if (showOverlay) {
+        elParaRangeBadge.textContent = `음성 검색 범위: ${minIdx + 1}~${maxIdx + 1}번`;
+      }
+    }
+
+    const items = elParaList.querySelectorAll('.para-item');
+    items.forEach((item, i) => {
+      const inRange = showOverlay && i >= minIdx && i <= maxIdx;
+      if (inRange) {
+        const info = paragraphMatchScores.get(i) || null;
+        applyScoreOverlay(item, info, info === null);
+      } else {
+        clearScoreOverlay(item);
+      }
+    });
+  }
+
+  function renderVoiceStatus(status, detail = '') {
+    const label = VOICE_STATUS_LABELS[status] || status;
+    elVoiceStatusBadge.textContent = label;
+    elVoiceStatusBadge.className = `voice-status-badge status-${String(status).toLowerCase()}`;
+
+    const isActive = status !== VOICE_STATUS.OFF && status !== VOICE_STATUS.ERROR;
+    elBtnVoiceToggle.textContent = isActive ? '음성 추적 중지' : '음성 추적 시작';
+    elBtnVoiceToggle.classList.toggle('is-active', isActive);
+    elBtnVoiceResume.classList.toggle('hidden', status !== VOICE_STATUS.MANUAL_PAUSED);
+
+    if (detail) {
+      elVoiceDetailHint.textContent = detail;
+    } else if (status === VOICE_STATUS.OFF) {
+      elVoiceDetailHint.textContent = '로컬 STT 우선 추적 · 송출 창에는 상태 배지가 노출되지 않습니다.';
+    }
+  }
+
+  const voiceTracker = new VoiceTracker({
+    onStatusChange: (status, detail) => {
+      renderVoiceStatus(status, detail);
+    },
+    onAudioLevel: (pct) => {
+      elVoiceMeterFill.style.width = `${pct}%`;
+    },
+    onTranscript: (snippet) => {
+      elVoiceTranscriptText.textContent = snippet || '음성 대기 중...';
+    },
+    onDiagnostics: (diag) => {
+      elDiagFirstResult.textContent = diag.firstResultSec !== null ? `${diag.firstResultSec.toFixed(1)}초` : '-';
+      elDiagResultCount.textContent = String(diag.resultCount ?? 0);
+      elDiagLastElapsed.textContent = diag.elapsedSinceResultSec > 0 ? `${diag.elapsedSinceResultSec.toFixed(1)}초` : '-';
+      elDiagRestartCount.textContent = String(diag.restartCount ?? 0);
+      elDiagNoSpeechCount.textContent = String(diag.noSpeechCount ?? 0);
+      elDiagErrorCount.textContent = String(diag.errorCount ?? 0);
+
+      if (diag.stallWarning) {
+        elVoiceWatchdogAlert.classList.remove('hidden');
+        const errHint = diag.lastError ? ` · 최근 오류: ${diag.lastError}` : '';
+        elVoiceWatchdogAlert.textContent =
+          `⚠ 마이크 입력(${diag.lastMicLevel}%) 감지 중이나 ${diag.stallSec.toFixed(1)}초간 STT 텍스트 없음 (노이즈 억제/에코 캔슬링·연속 발화 정지·네트워크 확인${errHint})`;
+      } else {
+        elVoiceWatchdogAlert.classList.add('hidden');
+      }
+    },
+    onMatchScores: (scores) => {
+      paragraphMatchScores = new Map();
+      if (Array.isArray(scores)) {
+        scores.forEach((item) => {
+          paragraphMatchScores.set(item.index, {
+            percent: item.percent,
+            sentenceIndex: item.sentenceIndex,
+            progress: item.progress,
+          });
+        });
+      }
+      updateParagraphScoreBadges();
+    },
+    onMatch: (match) => {
+      const prevIdx = state.currentIndex;
+      const nextIdx = Math.max(0, Math.min(state.paragraphs.length - 1, match.paragraphIndex));
+      activeSentenceIndex = state.settings.voiceHighlight ? match.sentenceIndex : -1;
+
+      if (nextIdx !== prevIdx) {
+        state.currentIndex = nextIdx;
+        persistAndRender(false);
+        sync.post('NAVIGATE', {
+          currentIndex: nextIdx,
+          sentenceIndex: activeSentenceIndex,
+          source: match.source || 'voice',
+          smooth: true,
+        });
+      } else {
+        // 같은 단락 내 문장 하이라이트만 경량 갱신 (innerHTML 재생성 최소화)
+        if (state.settings.voiceHighlight) {
+          const spans = elPreviewCurrent.querySelectorAll('.prompt-sentence');
+          if (spans.length > 0) {
+            spans.forEach((span) => {
+              const sIdx = Number(span.getAttribute('data-sentence-idx'));
+              span.classList.toggle('is-current', sIdx === activeSentenceIndex);
+            });
+          } else {
+            elPreviewCurrent.innerHTML = formatParagraphSentencesHtml(
+              state.paragraphs[state.currentIndex] || '',
+              activeSentenceIndex
+            );
+          }
+        }
+        sync.post('VOICE_HIGHLIGHT', {
+          currentIndex: state.currentIndex,
+          sentenceIndex: activeSentenceIndex,
+          enabled: state.settings.voiceHighlight,
+        });
+      }
+    },
+    onResyncRequest: async (payload) => {
+      if (!geminiEnabled) {
+        throw new Error('Gemini API 키 미설정');
+      }
+      return resyncVoicePosition(payload);
+    },
+    onError: (msg) => {
+      elVoiceDetailHint.textContent = msg;
+    },
+  });
+
+  function syncVoiceContext() {
+    voiceTracker.updateContext({
+      paragraphs: state.paragraphs,
+      currentIndex: state.currentIndex,
+      settings: state.settings,
+    });
+  }
 
   const sync = new SyncManager('controller', (msg) => {
     if (msg.sender === 'controller') return;
@@ -96,6 +310,11 @@ export function initController(initialState) {
       case 'NAVIGATE':
         if (typeof msg.payload.currentIndex === 'number') {
           state.currentIndex = Math.max(0, Math.min(state.paragraphs.length - 1, msg.payload.currentIndex));
+          if (msg.payload.source === 'manual') {
+            activeSentenceIndex = -1;
+            voiceTracker.pauseByManualOverride();
+          }
+          syncVoiceContext();
           persistAndRender(false);
         }
         break;
@@ -113,6 +332,7 @@ export function initController(initialState) {
       rawScript: state.rawScript,
       paragraphs: state.paragraphs,
       currentIndex: state.currentIndex,
+      activeSentenceIndex,
       blackout: state.blackout,
       settings: state.settings,
     });
@@ -161,6 +381,14 @@ export function initController(initialState) {
     elNextOpacity.value = s.nextOpacity;
     elScrollSpeed.value = s.scrollSpeed;
     elShowDivider.checked = s.showDivider;
+    elVoiceThreshold.value = s.voiceAdvanceThreshold;
+    elValVoiceThreshold.textContent = `${s.voiceAdvanceThreshold}%`;
+    elVoiceHold.value = s.voiceAdlibHoldSec;
+    elValVoiceHold.textContent = `${Number(s.voiceAdlibHoldSec).toFixed(1)}초`;
+    elVoiceLookahead.value = s.voiceLookaheadRange;
+    elValVoiceLookahead.textContent = `${s.voiceLookaheadRange}단락`;
+    elVoiceHighlight.checked = s.voiceHighlight;
+    elVoiceResync.checked = s.voiceResyncEnabled;
 
     elValFontSize.textContent = `${s.fontSize} pt`;
     elValLetterSpacing.textContent = `${s.letterSpacing > 0 ? '+' : ''}${Number(s.letterSpacing).toFixed(1)}%`;
@@ -181,7 +409,9 @@ export function initController(initialState) {
     elPreviewScreen.style.backgroundColor = s.bgColor;
     elPreviewScreen.style.fontFamily = s.fontFamily;
 
-    elPreviewCurrent.innerHTML = formatParagraphHtml(state.paragraphs[idx] || '');
+    elPreviewCurrent.innerHTML = s.voiceHighlight && activeSentenceIndex >= 0
+      ? formatParagraphSentencesHtml(state.paragraphs[idx] || '', activeSentenceIndex)
+      : formatParagraphHtml(state.paragraphs[idx] || '');
     elPreviewCurrent.style.color = s.textColor;
     elPreviewCurrent.style.fontSize = `${previewCurrentPx}px`;
     elPreviewCurrent.style.letterSpacing = `${s.letterSpacing / 100}em`;
@@ -214,8 +444,11 @@ export function initController(initialState) {
       item.className = `para-item${i === state.currentIndex ? ' active' : ''}`;
       item.addEventListener('click', () => {
         state.currentIndex = i;
+        activeSentenceIndex = -1;
+        voiceTracker.pauseByManualOverride();
+        syncVoiceContext();
         persistAndRender();
-        sync.post('JUMP_TO_INDEX', { currentIndex: i });
+        sync.post('JUMP_TO_INDEX', { currentIndex: i, source: 'manual' });
       });
 
       const num = document.createElement('span');
@@ -228,30 +461,64 @@ export function initController(initialState) {
 
       item.appendChild(num);
       item.appendChild(content);
+
+      const minIdx = state.currentIndex;
+      const maxIdx = Math.min(state.paragraphs.length - 1, state.currentIndex + state.settings.voiceLookaheadRange);
+      if (voiceTracker.running && i >= minIdx && i <= maxIdx) {
+        const info = paragraphMatchScores.get(i) || null;
+        applyScoreOverlay(item, info, info === null);
+      }
+
       fragment.appendChild(item);
     });
 
     elParaList.appendChild(fragment);
 
+    if (elParaRangeBadge) {
+      const showOverlay = voiceTracker.running;
+      const minIdx = state.currentIndex;
+      const maxIdx = Math.min(state.paragraphs.length - 1, state.currentIndex + state.settings.voiceLookaheadRange);
+      elParaRangeBadge.classList.toggle('hidden', !showOverlay);
+      if (showOverlay) {
+        elParaRangeBadge.textContent = `음성 검색 범위: ${minIdx + 1}~${maxIdx + 1}번`;
+      }
+    }
+
     const activeEl = elParaList.querySelector('.para-item.active');
     if (activeEl) {
-      activeEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      const listRect = elParaList.getBoundingClientRect();
+      const activeRect = activeEl.getBoundingClientRect();
+      const listHeight = elParaList.clientHeight;
+      const activeCenterInList =
+        (activeRect.top - listRect.top) + elParaList.scrollTop + activeRect.height / 2;
+      const maxScroll = Math.max(0, elParaList.scrollHeight - listHeight);
+      const targetTop = Math.max(0, Math.min(maxScroll, activeCenterInList - listHeight * 0.45));
+      elParaList.scrollTo({
+        top: targetTop,
+        behavior: 'smooth',
+      });
     }
   }
 
   function nextSlide() {
     if (state.currentIndex < state.paragraphs.length - 1) {
       state.currentIndex += 1;
+      activeSentenceIndex = -1;
+      voiceTracker.pauseByManualOverride();
+      syncVoiceContext();
       persistAndRender();
-      sync.post('NAVIGATE', { currentIndex: state.currentIndex });
+      sync.post('NAVIGATE', { currentIndex: state.currentIndex, source: 'manual' });
     }
   }
 
   function prevSlide() {
     if (state.currentIndex > 0) {
       state.currentIndex -= 1;
+      activeSentenceIndex = -1;
+      voiceTracker.pauseByManualOverride();
+      syncVoiceContext();
       persistAndRender();
-      sync.post('NAVIGATE', { currentIndex: state.currentIndex });
+      sync.post('NAVIGATE', { currentIndex: state.currentIndex, source: 'manual' });
     }
   }
 
@@ -263,6 +530,7 @@ export function initController(initialState) {
 
   function updateSettings(partial) {
     state.settings = sanitizeSettings({ ...state.settings, ...partial });
+    syncVoiceContext();
     persistAndRender();
   }
 
@@ -272,9 +540,11 @@ export function initController(initialState) {
   elBtnBlackout.addEventListener('click', toggleBlackout);
 
   document.getElementById('btn-open-stage').addEventListener('click', () => {
+    saveStateToStorage(state);
     const prefix = getAppPrefix();
     const stageUrl = new URL(`${window.location.origin}${prefix}/index.html`);
     stageUrl.searchParams.set('mode', 'stage');
+    stageUrl.searchParams.set('index', String(state.currentIndex));
     window.open(stageUrl.toString(), 'ezprompt_stage', 'width=1280,height=720');
   });
 
@@ -284,12 +554,68 @@ export function initController(initialState) {
 
   // 자동 스크롤 제어
   elBtnAutoScrollToggle.addEventListener('click', () => {
-    updateSettings({ autoScrollPlaying: !state.settings.autoScrollPlaying });
+    const nextPlaying = !state.settings.autoScrollPlaying;
+    if (nextPlaying && voiceTracker.running) {
+      voiceTracker.stop();
+    }
+    updateSettings({ autoScrollPlaying: nextPlaying });
   });
   elBtnScrollTop.addEventListener('click', () => {
     state.currentIndex = 0;
+    activeSentenceIndex = -1;
+    voiceTracker.pauseByManualOverride();
+    syncVoiceContext();
     persistAndRender();
     sync.post('SCROLL_TOP');
+  });
+
+  // 실시간 음성 추적 제어
+  elBtnVoiceToggle.addEventListener('click', async () => {
+    if (voiceTracker.running) {
+      voiceTracker.stop();
+      activeSentenceIndex = -1;
+      sync.post('VOICE_HIGHLIGHT', { currentIndex: state.currentIndex, sentenceIndex: -1, enabled: false });
+      render();
+      return;
+    }
+    // 음성 추적 시작 시 발표자 시선 흐름을 유지하도록 연속 스크롤 모드로 자동 전환
+    updateSettings({ mode: 'scroll', autoScrollPlaying: false });
+    syncVoiceContext();
+    await voiceTracker.start();
+    updateParagraphScoreBadges();
+  });
+
+  elBtnVoiceResume.addEventListener('click', () => {
+    syncVoiceContext();
+    voiceTracker.resume();
+  });
+
+  elVoiceThreshold.addEventListener('input', (e) => {
+    updateSettings({ voiceAdvanceThreshold: Number(e.target.value) });
+  });
+  elVoiceHold.addEventListener('input', (e) => {
+    updateSettings({ voiceAdlibHoldSec: Number(e.target.value) });
+  });
+  elVoiceLookahead.addEventListener('input', (e) => {
+    updateSettings({ voiceLookaheadRange: Number(e.target.value) });
+    if (voiceTracker.running) {
+      voiceTracker.emitMatchScores();
+    } else {
+      updateParagraphScoreBadges();
+    }
+  });
+  elVoiceHighlight.addEventListener('change', (e) => {
+    const enabled = e.target.checked;
+    if (!enabled) activeSentenceIndex = -1;
+    updateSettings({ voiceHighlight: enabled });
+    sync.post('VOICE_HIGHLIGHT', {
+      currentIndex: state.currentIndex,
+      sentenceIndex: activeSentenceIndex,
+      enabled,
+    });
+  });
+  elVoiceResync.addEventListener('change', (e) => {
+    updateSettings({ voiceResyncEnabled: e.target.checked });
   });
 
   // 타이포그래피 & 배색 이벤트
@@ -352,6 +678,8 @@ export function initController(initialState) {
       state.rawScript = saved.content;
       state.paragraphs = parseScript(saved.content);
       state.currentIndex = 0;
+      activeSentenceIndex = -1;
+      syncVoiceContext();
       elModal.classList.add('hidden');
       persistAndRender();
     } catch (err) {
@@ -519,6 +847,8 @@ export function initController(initialState) {
     state.rawScript = selectedLibScript.content;
     state.paragraphs = parseScript(selectedLibScript.content);
     state.currentIndex = 0;
+    activeSentenceIndex = -1;
+    syncVoiceContext();
     elLibModal.classList.add('hidden');
     persistAndRender();
   });
@@ -588,5 +918,17 @@ export function initController(initialState) {
 
   // 초기 렌더링 및 송출 창에 상태 요청 안내
   render();
+  syncVoiceContext();
+  getVoiceStatus()
+    .then((info) => {
+      geminiEnabled = Boolean(info.gemini_enabled);
+      elVoiceGeminiStatus.textContent = geminiEnabled
+        ? `Gemini 연결됨 (${info.model})`
+        : 'Gemini API 키 미설정 (로컬 STT 전용 모드)';
+    })
+    .catch(() => {
+      geminiEnabled = false;
+      elVoiceGeminiStatus.textContent = 'Gemini 상태 확인 실패 (로컬 STT 전용 모드)';
+    });
   sync.post('CONTROLLER_READY');
 }

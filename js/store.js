@@ -22,6 +22,12 @@ export const DEFAULT_SETTINGS = {
   showDivider: true,
   scrollSpeed: 45, // 10 ~ 200 px/s
   autoScrollPlaying: false,
+  // 음성 추적 설정
+  voiceAdvanceThreshold: 80, // 65 ~ 95 %
+  voiceHighlight: true,
+  voiceResyncEnabled: true,
+  voiceAdlibHoldSec: 2.5, // 1.5 ~ 6.0 s
+  voiceLookaheadRange: 5, // 1 ~ 15 단락 (검색/일치율 표시 거리)
 };
 
 function clamp(val, min, max, fallback) {
@@ -45,6 +51,11 @@ export function sanitizeSettings(raw = {}) {
     showDivider: raw.showDivider !== undefined ? Boolean(raw.showDivider) : true,
     scrollSpeed: clamp(raw.scrollSpeed, 10, 200, DEFAULT_SETTINGS.scrollSpeed),
     autoScrollPlaying: Boolean(raw.autoScrollPlaying),
+    voiceAdvanceThreshold: clamp(raw.voiceAdvanceThreshold, 65, 95, DEFAULT_SETTINGS.voiceAdvanceThreshold),
+    voiceHighlight: raw.voiceHighlight !== undefined ? Boolean(raw.voiceHighlight) : DEFAULT_SETTINGS.voiceHighlight,
+    voiceResyncEnabled: raw.voiceResyncEnabled !== undefined ? Boolean(raw.voiceResyncEnabled) : DEFAULT_SETTINGS.voiceResyncEnabled,
+    voiceAdlibHoldSec: clamp(raw.voiceAdlibHoldSec, 1.5, 6, DEFAULT_SETTINGS.voiceAdlibHoldSec),
+    voiceLookaheadRange: Math.round(clamp(raw.voiceLookaheadRange, 1, 15, DEFAULT_SETTINGS.voiceLookaheadRange)),
   };
 }
 

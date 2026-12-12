@@ -60,6 +60,75 @@
           </label>
         </section>
 
+        <!-- 실시간 음성 추적 패널 (컨트롤 창 전용 노출) -->
+        <section class="panel-group voice-panel" id="voice-tracking-group">
+          <div class="voice-panel-header">
+            <h2 class="panel-title">실시간 음성 추적 (AI 하이브리드)</h2>
+            <span class="voice-status-badge status-off" id="voice-status-badge">대기 중</span>
+          </div>
+
+          <div class="voice-controls">
+            <button type="button" class="btn btn-primary" id="btn-voice-toggle">음성 추적 시작</button>
+            <button type="button" class="btn btn-accent hidden" id="btn-voice-resume">추적 재개</button>
+          </div>
+
+          <div class="voice-meter-row" title="OS/브라우저 기본 마이크 입력 레벨">
+            <span class="voice-meter-label">MIC</span>
+            <div class="voice-meter-track">
+              <div class="voice-meter-fill" id="voice-meter-fill"></div>
+            </div>
+          </div>
+
+          <div class="voice-transcript-box" id="voice-transcript-box">
+            <span id="voice-transcript-text">음성 추적을 시작하면 최근 인식 문장이 표시됩니다.</span>
+          </div>
+          <div class="voice-watchdog-alert hidden" id="voice-watchdog-alert" role="alert"></div>
+          <div class="voice-diag-grid" id="voice-diag-grid" title="Web Speech API 실시간 진단 지표">
+            <span>첫 인식: <strong id="diag-first-result">-</strong></span>
+            <span>수신: <strong id="diag-result-count">0</strong>건</span>
+            <span>마지막: <strong id="diag-last-elapsed">-</strong></span>
+            <span>재시작: <strong id="diag-restart-count">0</strong>회</span>
+            <span>무음: <strong id="diag-nospeech-count">0</strong></span>
+            <span>오류: <strong id="diag-error-count">0</strong></span>
+          </div>
+          <p class="panel-hint" id="voice-detail-hint">로컬 STT 우선 추적 · 송출 창에는 상태 배지가 노출되지 않습니다.</p>
+
+          <label class="slider-row">
+            <div class="slider-label">
+              <span>선제 전환 지점 (단락 진행률)</span>
+              <strong id="val-voice-threshold">80%</strong>
+            </div>
+            <input type="range" id="input-voice-threshold" min="65" max="95" step="5" value="80" />
+          </label>
+
+          <label class="slider-row">
+            <div class="slider-label">
+              <span>애드리브 홀드 대기</span>
+              <strong id="val-voice-hold">2.5초</strong>
+            </div>
+            <input type="range" id="input-voice-hold" min="1.5" max="6" step="0.5" value="2.5" />
+          </label>
+
+          <label class="slider-row">
+            <div class="slider-label">
+              <span>일치율 검색 거리 (현재 + N단락)</span>
+              <strong id="val-voice-lookahead">5단락</strong>
+            </div>
+            <input type="range" id="input-voice-lookahead" min="1" max="15" step="1" value="5" />
+          </label>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="input-voice-highlight" checked />
+            <span>현재 읽는 문장 하이라이트</span>
+          </label>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="input-voice-resync" checked />
+            <span>Gemini 점프 재동기화</span>
+          </label>
+          <p class="panel-hint voice-gemini-hint" id="voice-gemini-status">Gemini 상태 확인 중...</p>
+        </section>
+
         <section class="panel-group">
           <h2 class="panel-title">글꼴 및 크기</h2>
           <label class="select-row">
@@ -164,7 +233,7 @@
 
         <div class="para-list-box">
           <div class="para-list-header">
-            <span>전체 단락 목록 (클릭 시 즉시 이동)</span>
+            <span>전체 단락 목록 (클릭 시 즉시 이동)<span class="para-range-badge hidden" id="para-voice-range-badge"></span></span>
             <span id="para-total-count">총 1개 단락</span>
           </div>
           <div class="para-list" id="ctrl-para-list"></div>

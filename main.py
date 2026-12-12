@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 import json
 import os
@@ -14,14 +15,55 @@ import urllib.parse
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+import requests
 
 from db import ScriptDatabase
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_dotenv(env_path: str) -> None:
+    """외부 의존성 없이 .env 파일을 읽어 미설정 환경변수만 로드합니다."""
+    if not os.path.isfile(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as fp:
+            for raw_line in fp:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                if key:
+                    os.environ.setdefault(key, value)
+    except OSError:
+        pass
+
+
+_load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+
+def _get_gemini_config() -> dict[str, Any]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = (os.getenv("GEMINI_MODEL_NAME") or os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    raw_max_tokens = os.getenv("GEMINI_API_MAX_TOKENS", "256").strip()
+    try:
+        max_tokens = max(64, min(2048, int(raw_max_tokens)))
+    except ValueError:
+        max_tokens = 256
+    return {
+        "api_key": api_key,
+        "enabled": bool(api_key),
+        "model": model or "gemini-2.5-flash",
+        "max_tokens": max_tokens,
+    }
 
 
 def normalize_prefix(raw: str | None) -> str:
@@ -51,6 +93,125 @@ class ScriptPayload(BaseModel):
     title: str = ""
     content: str = ""
     note: str = "원고 저장"
+
+
+class VoiceResyncPayload(BaseModel):
+    transcript: str
+    paragraphs: list[str]
+    currentIndex: int = 0
+
+
+def _call_gemini_resync(
+    config: dict[str, Any],
+    transcript: str,
+    paragraphs: list[str],
+    current_index: int,
+) -> dict[str, Any]:
+    numbered_script = "\n".join(
+        f"[{idx}] {text.strip()}" for idx, text in enumerate(paragraphs)
+    )
+    prompt = (
+        "당신은 실시간 설교·강연 프롬프터 위치 추적기입니다.\n"
+        "아래 번호가 매겨진 전체 원고와 발표자의 최근 발화를 비교하여, 발표자가 현재 읽고 있는 단락 번호를 JSON으로만 반환하세요.\n"
+        "규칙:\n"
+        "1. 의역, 조사/어미 변경, 고유명사 오인식이 있어도 문맥상 가장 가까운 단락 번호를 선택합니다.\n"
+        "2. 최근 발화가 원고와 무관한 애드리브(개인 예화, 즉흥 인사 등)라면 paragraphIndex는 null, confidence는 0.0~0.4로 반환합니다.\n"
+        "3. 반환 형식은 반드시 다음 JSON 객체만 출력합니다:\n"
+        '{"paragraphIndex": number | null, "confidence": number, "reason": "짧은 한국어 사유"}\n\n'
+        f"현재 단락 번호: {current_index}\n"
+        f"[전체 원고]\n{numbered_script}\n\n"
+        f"[발표자 최근 발화]\n{transcript.strip()}"
+    )
+
+    endpoint = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{urllib.parse.quote(config['model'], safe='-._')}:generateContent"
+    )
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": config["max_tokens"],
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = requests.post(
+        endpoint,
+        params={"key": config["api_key"]},
+        json=body,
+        timeout=8,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Gemini API 오류 ({resp.status_code})")
+
+    data = resp.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return {"paragraphIndex": None, "confidence": 0.0, "reason": "empty_candidates"}
+
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    raw_text = "".join(part.get("text", "") for part in parts).strip()
+    if raw_text.startswith("```"):
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+
+    parsed = json.loads(raw_text)
+    raw_idx = parsed.get("paragraphIndex")
+    idx: int | None = None
+    if isinstance(raw_idx, int) and 0 <= raw_idx < len(paragraphs):
+        idx = raw_idx
+    elif isinstance(raw_idx, float) and raw_idx.is_integer() and 0 <= int(raw_idx) < len(paragraphs):
+        idx = int(raw_idx)
+
+    try:
+        confidence = max(0.0, min(1.0, float(parsed.get("confidence", 0.0))))
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    return {
+        "paragraphIndex": idx,
+        "confidence": round(confidence, 3),
+        "reason": str(parsed.get("reason", ""))[:120],
+        "model": config["model"],
+    }
+
+
+@router.get("/api/voice/status")
+def api_voice_status() -> dict[str, Any]:
+    """Gemini API 연동 가능 여부를 반환합니다 (API 키는 노출하지 않음)."""
+    cfg = _get_gemini_config()
+    return {
+        "gemini_enabled": cfg["enabled"],
+        "model": cfg["model"],
+        "max_tokens": cfg["max_tokens"],
+    }
+
+
+@router.post("/api/voice/resync")
+async def api_voice_resync(payload: VoiceResyncPayload) -> dict[str, Any]:
+    """최근 발화와 전체 원고를 Gemini Flash로 분석해 현재 단락 인덱스를 재탐색합니다."""
+    cfg = _get_gemini_config()
+    if not cfg["enabled"]:
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY가 설정되어 있지 않습니다.")
+
+    transcript = payload.transcript.strip()
+    if len(transcript) < 4:
+        raise HTTPException(status_code=400, detail="발화 텍스트가 너무 짧습니다.")
+    if not payload.paragraphs:
+        raise HTTPException(status_code=400, detail="원고 단락이 비어 있습니다.")
+
+    safe_idx = max(0, min(len(payload.paragraphs) - 1, payload.currentIndex))
+    try:
+        return await asyncio.to_thread(
+            _call_gemini_resync,
+            cfg,
+            transcript,
+            payload.paragraphs,
+            safe_idx,
+        )
+    except (requests.RequestException, RuntimeError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini 응답 파싱 실패: {exc}") from exc
 
 
 @router.get("/api/status")
@@ -176,5 +337,10 @@ def serve_index() -> HTMLResponse:
 
 
 app.include_router(router)
+if DEFAULT_PREFIX:
+    @app.get("/", include_in_schema=False)
+    def redirect_root_to_prefix() -> RedirectResponse:
+        return RedirectResponse(url=f"{DEFAULT_PREFIX}/", status_code=307)
+
 app.mount(f"{DEFAULT_PREFIX}/css", StaticFiles(directory=os.path.join(BASE_DIR, "css")), name="css")
 app.mount(f"{DEFAULT_PREFIX}/js", StaticFiles(directory=os.path.join(BASE_DIR, "js")), name="js")

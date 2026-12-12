@@ -76,3 +76,14 @@ export async function restoreBackup(backupObject) {
     body: JSON.stringify(backupObject),
   });
 }
+
+export async function getVoiceStatus() {
+  return requestJson('/api/voice/status');
+}
+
+export async function resyncVoicePosition({ transcript, paragraphs, currentIndex }) {
+  return requestJson('/api/voice/resync', {
+    method: 'POST',
+    body: JSON.stringify({ transcript, paragraphs, currentIndex }),
+  });
+}

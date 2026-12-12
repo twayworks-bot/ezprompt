@@ -18,6 +18,7 @@ env/
 
 
 .venv
+.env
 syncgithub.py
 syncgithub.env
 

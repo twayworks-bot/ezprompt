@@ -23,6 +23,15 @@
   - 자동 스크롤 `시작/일시정지`, `맨 위로`, 속도 조절(`10 ~ 200 px/s`) 실시간 동기화
 - **자동 문단 파싱**:
   - 원고 입력 시 **빈 줄(엔터 2번)** 기준으로 문단 자동 분리, 문단 내 줄바꿈 유지
+- **실시간 음성 추적 (AI 하이브리드: 로컬 STT + Gemini API)**:
+  - 1차로 브라우저 Web Speech API와 한국어 퍼지 매칭(정규화 + 음절 2-gram + 전진 가중치)으로 순차 발화 시 즉각(0.1초 이내) 문장 하이라이트 및 단락 전환
+  - **연속 스크롤 자동 전환 & 상단 기준 부드러운 스크롤**: 음성 추적 시작 시 자동으로 `연속 스크롤` 모드로 전환하되 **실제 발화 문장이 매칭될 때까지는 대기**하며, 매칭 시 `requestAnimationFrame` 기반 감쇠 스크롤(불감대 `±32px`, 최대 속도 `280 px/s`)로 찾은 문장을 화면 위에서 2~3번째 줄(약 `22%`)에 부드럽게 유지해 다음 단락을 미리 볼 수 있게 함
+  - 오버랩 모드에서는 단락 내 `65~95%`(기본 `80%`) 진행률 도달 시 다음 단락 선제 전환
+  - 2차로 애드리브·문단 스킵으로 매칭 실패가 지속될 때만 FastAPI 프록시(`/api/voice/resync`)를 통해 Gemini Flash로 점프 위치 재탐색
+  - **애드리브 홀드**: 원고 외 발화 시 마지막 위치 고정 및 컨트롤 창 상태 표시
+  - **수동 클리커 최우선 오버라이드**: 조작 창/송출 창 어느 쪽에서든 클리커·키보드 이동 시 즉시 `수동 일시정지`로 전환
+  - **송출 창 집중 UI**: 상태 배지·마이크 레벨 미터·인식 텍스트는 컨트롤 창에만 표시하고 70인치 TV 송출 창에는 노출하지 않음
+  - **단락별 일치율(%) 오버레이**: 음성 추적 실행 시 현재 단락부터 지정한 검색 거리(기본 `5단락`, 좌측 슬라이더 `1~15단락` 조절 가능)까지 `"전체 단락 목록"` 각 단락 블럭에 우측 상단 반투명 오버레이 배지(`대기` / `XX%`)와 하단 게이지 바(70%↑ 초록 / 40%↑ 주황 / 그 외 회색), 헤더 검색 범위 배지 및 매칭 문장·진행률 툴팁을 표시
 - **SQLite 원고 관리 · 백업 · 수정 이력 복원**:
   - 원고를 제목과 함께 SQLite DB(`data/ezprompt.db`)에 저장하고 목록에서 검색·불러오기·바로 수정/저장·삭제
   - 원고 수정 시마다 이전/현재 버전을 자동 기록하여 **수정 이력에서 원하는 버전으로 즉시 복원**
@@ -52,12 +61,14 @@ ezprompt/
 │   └── style.css           # 조작 UI 및 70인치 TV 송출 스테이지 스타일
 ├── js/
 │   ├── app.js              # 모드 분기 진입점
-│   ├── api.js              # SQLite 원고 관리 REST API 클라이언트
-│   ├── controller.js       # 조작/편집 창, 원고 관리/복원 모달, 실시간 미리보기
-│   ├── stage.js            # 송출 전용 창 렌더링, 오버랩/연속·자동 스크롤, 전체화면
+│   ├── api.js              # SQLite 원고 관리 및 음성 재동기화 REST API 클라이언트
+│   ├── controller.js       # 조작/편집 창, 음성 추적 패널, 원고 관리/복원 모달, 실시간 미리보기
+│   ├── matcher.js          # 한국어 정규화 및 음절 N-gram 퍼지 매칭 엔진
+│   ├── voice.js            # Web Speech API, 레벨 미터, 애드리브 홀드/재동기화 상태 머신
+│   ├── stage.js            # 송출 전용 창 렌더링(DOM 재사용), 문장 하이라이트, 전체화면
 │   ├── store.js            # 상태 관리, 범위 검증 및 localStorage 저장
 │   ├── sync.js             # BroadcastChannel 실시간 창 간 동기화
-│   ├── parser.js           # 빈 줄 기준 문단 자동 파서
+│   ├── parser.js           # 빈 줄 기준 단락 파서 및 문장(구) 분할 헬퍼
 │   └── input.js            # 무선 클리커 및 키보드 단축키 바인딩
 ├── notes/                  # 요구사항, 개발 계획, 히스토리, 산출물 기록
 └── README.md               # 프로젝트 안내 문서
@@ -70,16 +81,36 @@ ezprompt/
 ### 1) Docker 실행 (운영/배포 권장)
 ```powershell
 docker build -t ezprompt .
-docker run -d -p 5000:5000 -e DEFAULT_PREFIX=/ezprompt -e DB_PATH=/app/data/ezprompt.db -v ezprompt_data:/app/data --name ezprompt ezprompt
+docker run -d -p 5000:5000 `
+  -e DEFAULT_PREFIX=/ezprompt `
+  -e DB_PATH=/app/data/ezprompt.db `
+  -e GEMINI_API_KEY=<발급받은_API_키> `
+  -e GEMINI_MODEL_NAME=gemini-2.5-flash `
+  -e GEMINI_API_MAX_TOKENS=256 `
+  -v ezprompt_data:/app/data --name ezprompt ezprompt
 ```
 - 접속 주소: `http://localhost:5000/ezprompt/`
 - 헬스체크: `GET http://localhost:5000/ezprompt/api/status`
+- 음성 재동기화 연동 상태: `GET http://localhost:5000/ezprompt/api/voice/status`
 
 ### 2) 로컬 Python 실행 (개발/테스트)
-```powershell
-python run_server.py
+- 프로젝트 루트의 `.env` 파일에 아래 환경변수를 설정하면 FastAPI 서버([main.py](main.py))가 자동 로드합니다. (미설정 시 로컬 STT 전용 모드로 동작)
+```env
+GEMINI_API_KEY=발급받은_API_키
+GEMINI_MODEL_NAME=gemini-2.5-flash
+GEMINI_API_MAX_TOKENS=256
 ```
-- 기본 접속 주소: `http://127.0.0.1:5000/ezprompt/index.html` (`DEFAULT_PREFIX` 환경변수로 변경 가능)
+```powershell
+uvicorn main:app --host 127.0.0.1 --port 5000
+```
+- 기본 접속 주소: `http://127.0.0.1:5000/ezprompt/` (`http://127.0.0.1:5000/` 접속 시 `DEFAULT_PREFIX` 경로로 자동 리다이렉트, 기존 `run_server.py`도 로컬 정적/SQLite 서버로 유지됨)
+
+### 3) 실시간 음성 추적 (하이브리드) 사용법
+1. Chrome 또는 Edge 브라우저에서 `http://localhost:5000/ezprompt/` (또는 `https://...`)로 접속합니다.
+2. 강단 오디오 인터페이스(Aux Out 직결)를 OS 기본 마이크 입력 장치로 지정합니다.
+3. 좌측 **실시간 음성 추적 (AI 하이브리드)** 패널에서 **`음성 추적 시작`**을 누릅니다.
+4. 발화 중 상태(`음성 추적 중`, `애드리브 감지`, `Gemini 재동기화 중`, `수동 일시정지`)와 마이크 입력 레벨은 **컨트롤 창에서만** 표시됩니다.
+5. 클리커(`PageUp`/`PageDown` 등)로 수동 이동하면 즉시 `수동 일시정지`로 전환되며, **`추적 재개`** 버튼으로 다시 자동 추적을 시작할 수 있습니다.
 
 ### 2) 원고 입력 · 저장 · 이력 복원 및 백업
 1. 상단 **`원고 입력/수정`** 버튼을 클릭해 제목과 원고를 입력한 뒤 **`저장 후 적용`**(또는 **`새 원고로 저장`**)을 누르면 SQLite DB에 저장되면서 수정 이력이 자동 기록됩니다.
